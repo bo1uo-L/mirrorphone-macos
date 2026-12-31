@@ -1,0 +1,15 @@
+# Xcode build output
+build/
+DerivedData/
+DerivedData-*/
+
+# Local Xcode state
+xcuserdata/
+*.xcuserstate
+
+# Platform metadata
+.DS_Store
+
+# Local logs and temporary signing artifacts
+*.log
+*.cstemp
