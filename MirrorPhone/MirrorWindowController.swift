@@ -523,6 +523,10 @@ final class MirrorWindowController: NSWindowController, NSWindowDelegate {
         UserDefaults.standard.register(defaults: ["directDisplay": true])   // measured: shown ~12 ms after arrival
         mirror.usesDirectDisplay = UserDefaults.standard.directDisplay
         let mirrorView = mirror
+        mirror.textSnapshot = { [weak self] in
+            guard let self else { return nil }
+            return self.source == .wifi ? self.wireless.snapshot() : self.capture.snapshot()
+        }
         displayObservation = UserDefaults.standard.observe(\.directDisplay, options: [.new]) { _, _ in
             DispatchQueue.main.async { mirrorView.usesDirectDisplay = UserDefaults.standard.directDisplay }
         }
