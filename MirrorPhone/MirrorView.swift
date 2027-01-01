@@ -1,12 +1,73 @@
 import AppKit
 import AVFoundation
 import CoreImage
+import Vision
+
+/// On-device text recognition for a mouse-dragged rectangle of the mirrored picture. Vision returns boxes in its own
+/// oriented image coordinates (origin bottom-left); the caller works in normalized display coordinates (origin top-left).
+private enum MirroredTextOCR {
+    private static let context = CIContext(options: [.useSoftwareRenderer: false])
+
+    static func recognize(_ image: CGImage, rotation: Int, selection: CGRect) -> String {
+        let orientation: CGImagePropertyOrientation
+        switch rotation {
+        case 90: orientation = .right
+        case 180: orientation = .down
+        case 270: orientation = .left
+        default: orientation = .up
+        }
+        let ci = CIImage(cgImage: image).oriented(orientation)
+        let oriented = context.createCGImage(ci, from: ci.extent) ?? image
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        do { try VNImageRequestHandler(cgImage: oriented).perform([request]) } catch {
+            Log.error("text selection: recognition failed (\(error.localizedDescription))")
+            return ""
+        }
+        var lines: [(top: CGFloat, left: CGFloat, text: String)] = []
+        for observation in request.results ?? [] {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let string = candidate.string
+            var picked = ""
+            // Character boxes let the drag rectangle select part of a Vision line, not always the whole line.
+            var index = string.startIndex
+            while index < string.endIndex {
+                let next = string.index(after: index)
+                if let character = try? candidate.boundingBox(for: index..<next) {
+                    let r = topLeft(character.boundingBox)
+                    let center = CGPoint(x: r.midX, y: r.midY)
+                    if selection.contains(center) { picked.append(contentsOf: string[index..<next]) }
+                }
+                index = next
+            }
+            if picked.isEmpty {
+                let whole = topLeft(observation.boundingBox)
+                if selection.intersects(whole) { picked = string }
+            }
+            let trimmed = picked.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let box = topLeft(observation.boundingBox)
+                lines.append((box.midY, box.minX, trimmed))
+            }
+        }
+        return lines.sorted { abs($0.top - $1.top) > 0.02 ? $0.top < $1.top : $0.left < $1.left }
+            .map(\.text).joined(separator: "\n")
+    }
+
+    private static func topLeft(_ box: CGRect) -> CGRect {
+        CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
+    }
+}
 
 /// Shows the live iPhone screen and turns mouse, trackpad and keyboard input into iPhone gestures.
 final class MirrorView: NSView {
     let previewLayer = AVCaptureVideoPreviewLayer()
     /// Draws frames straight from the capture output (see DirectVideo). Which one shows: `usesDirectDisplay`.
     let direct = DirectVideo()
+    /// A full-resolution still of what is currently displayed, supplied by the controller's active wired/Wi-Fi source.
+    var textSnapshot: (() -> CGImage?)?
     var usesDirectDisplay = false {
         didSet {
             guard usesDirectDisplay != oldValue else { return }
@@ -99,6 +160,9 @@ final class MirrorView: NSView {
     static let freezeBlurRadius: CGFloat = 18
     private let toastView = ToastView()
     private let touchDot = CAShapeLayer()
+    private let textSelectionLayer = CAShapeLayer()
+    private var textSelectionStart: CGPoint?
+    private var textSelectionCurrent: CGPoint = .zero
     /// Draw a circle where you click (off unless turned on in Window > Show Clicks).
     var showsClicks = UserDefaults.standard.bool(forKey: "showClicks") {
         didSet { UserDefaults.standard.set(showsClicks, forKey: "showClicks"); if !showsClicks { hideDot() } }
@@ -157,6 +221,13 @@ final class MirrorView: NSView {
         freezeLayer.contentsGravity = .resizeAspect           // letterbox the still exactly as the live layers do
         freezeLayer.cornerCurve = .continuous
         layer?.addSublayer(freezeLayer)
+
+        textSelectionLayer.fillColor = NSColor.systemBlue.withAlphaComponent(0.18).cgColor
+        textSelectionLayer.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        textSelectionLayer.lineWidth = 1.5
+        textSelectionLayer.lineDashPattern = [5, 3]
+        textSelectionLayer.isHidden = true
+        layer?.addSublayer(textSelectionLayer)
 
         overlay.translatesAutoresizingMaskIntoConstraints = false
         addSubview(overlay)
@@ -412,6 +483,15 @@ final class MirrorView: NSView {
         window?.makeFirstResponder(self)
         finishAccent()
         let p = convert(event.locationInWindow, from: nil)
+        // ⌥-drag is reserved for copying text from the picture itself. Ordinary drags stay iPhone swipes below.
+        if event.modifierFlags.contains(.option), isLive, videoRect.contains(p) {
+            path = []
+            hideDot()
+            textSelectionStart = p
+            textSelectionCurrent = p
+            updateTextSelection()
+            return
+        }
         guard isLive, let n = normalized(p) else { path = []; return }
         downTimestamp = event.timestamp
         downPointInView = p
@@ -422,6 +502,13 @@ final class MirrorView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if textSelectionStart != nil {
+            let p = convert(event.locationInWindow, from: nil)
+            textSelectionCurrent = CGPoint(x: min(max(p.x, videoRect.minX), videoRect.maxX),
+                                           y: min(max(p.y, videoRect.minY), videoRect.maxY))
+            updateTextSelection()
+            return
+        }
         guard !path.isEmpty else { return }
         let p = convert(event.locationInWindow, from: nil)
         guard let n = normalized(p, clamp: true) else { return }
@@ -433,6 +520,20 @@ final class MirrorView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         hideDot()
+        if textSelectionStart != nil {
+            let p = convert(event.locationInWindow, from: nil)
+            textSelectionCurrent = CGPoint(x: min(max(p.x, videoRect.minX), videoRect.maxX),
+                                           y: min(max(p.y, videoRect.minY), videoRect.maxY))
+            let rect = textSelectionRect
+            textSelectionStart = nil
+            textSelectionLayer.isHidden = true
+            guard rect.width >= 4, rect.height >= 4 else {
+                toast("Hold Option and drag a box around text to copy it")
+                return
+            }
+            copyMirroredText(in: rect)
+            return
+        }
         guard !path.isEmpty, let remote else { return }
         let held = event.timestamp - downTimestamp
         let start = path[0]
@@ -448,6 +549,48 @@ final class MirrorView: NSView {
             remote.mouseGestureEnded(.drag(path: RemoteControl.simplify(path)))
         }
         path = []
+    }
+
+    private var textSelectionRect: CGRect {
+        guard let start = textSelectionStart else { return .null }
+        let end = textSelectionCurrent
+        return CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
+    }
+
+    private func updateTextSelection() {
+        let r = textSelectionRect
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        textSelectionLayer.path = CGPath(rect: r, transform: nil)
+        textSelectionLayer.isHidden = r.width < 1 || r.height < 1
+        CATransaction.commit()
+    }
+
+    /// Copies only recognized plain text inside the dragged rectangle. OCR runs locally in Vision on a background queue;
+    /// the picture itself never leaves the Mac.
+    private func copyMirroredText(in selected: CGRect) {
+        guard let image = textSnapshot?() else {
+            toast("No current picture to read text from")
+            return
+        }
+        let picture = videoRect
+        let clipped = selected.intersection(picture)
+        guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return }
+        let normalized = CGRect(x: (clipped.minX - picture.minX) / picture.width,
+                                y: (clipped.minY - picture.minY) / picture.height,
+                                width: clipped.width / picture.width, height: clipped.height / picture.height)
+        let rotation = displayRotation
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let text = MirroredTextOCR.recognize(image, rotation: rotation, selection: normalized)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard !text.isEmpty else { self.toast("No text found in that selection"); return }
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                self.toast("Copied text from the mirrored picture")
+                Log.info("text selection: copied \(text.count) characters from the mirrored picture")
+            }
+        }
     }
 
     /// Right-click = long press (opens context menus / jiggle mode on iPhone).
